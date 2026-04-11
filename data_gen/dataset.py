@@ -13,6 +13,10 @@ import numpy as np
 import pandas as pd
 
 from .scm import (
+    BINARY_FAMILY,
+    CATEGORICAL_FAMILY,
+    CONTINUOUS_FAMILY,
+    COUNT_FAMILY,
     NodeSpec,
     evaluate_dag,
     get_ancestors,
@@ -34,6 +38,186 @@ class SyntheticDataset:
     X: pd.DataFrame
     y: pd.Series
     info: dict[str, Any]
+
+
+def sample_population_context(
+    rng: np.random.Generator,
+    n_samples: int,
+    structure_type: str,
+    difficulty_level: str,
+) -> dict[str, Any]:
+    """Sample row-level population structure metadata for the dataset regime."""
+    difficulty_scale = {"easy": 0.7, "medium": 1.0, "hard": 1.2}[difficulty_level]
+
+    if structure_type == "clustered_subpopulations":
+        n_groups = int(rng.integers(2, 5))
+        group_weights = rng.dirichlet(np.ones(n_groups))
+        row_group_ids = rng.choice(n_groups, size=n_samples, p=group_weights).astype(int)
+        suggested_test_mask = np.zeros(n_samples, dtype=bool)
+        scale_base = 0.55 * difficulty_scale
+    elif structure_type == "mild_train_test_population_shift":
+        n_groups = 2
+        suggested_test_fraction = 0.25
+        suggested_test_size = max(1, int(round(suggested_test_fraction * n_samples)))
+        row_group_ids = np.zeros(n_samples, dtype=int)
+        row_group_ids[-suggested_test_size:] = 1
+        suggested_test_mask = np.zeros(n_samples, dtype=bool)
+        suggested_test_mask[-suggested_test_size:] = True
+        group_weights = np.array(
+            [float(1.0 - suggested_test_fraction), float(suggested_test_fraction)],
+            dtype=float,
+        )
+        scale_base = 0.28 * difficulty_scale
+    else:
+        n_groups = 1
+        row_group_ids = np.zeros(n_samples, dtype=int)
+        suggested_test_mask = np.zeros(n_samples, dtype=bool)
+        group_weights = np.array([1.0], dtype=float)
+        scale_base = 0.0
+
+    group_counts = np.bincount(row_group_ids, minlength=n_groups)
+    return {
+        "structure_type": structure_type,
+        "n_groups": n_groups,
+        "row_group_ids": row_group_ids,
+        "group_weights": [float(weight) for weight in group_weights],
+        "group_counts": group_counts.tolist(),
+        "suggested_test_mask": suggested_test_mask,
+        "continuous_shift_scale": scale_base,
+        "binary_logit_shift_scale": scale_base * 1.2,
+        "count_log_rate_shift_scale": scale_base * 0.9,
+        "categorical_logit_shift_scale": scale_base * 1.1,
+    }
+
+
+def sample_dataset_regime(
+    rng: np.random.Generator,
+    n_samples: int,
+    missing_rate: float,
+) -> dict[str, Any]:
+    """Sample a high-level regime and derive downstream generator controls."""
+    difficulty_level = str(rng.choice(["easy", "medium", "hard"], p=[0.3, 0.45, 0.25]))
+    graph_sparsity = str(rng.choice(["sparse", "dense"], p=[0.65, 0.35]))
+    population_structure = str(
+        rng.choice(
+            ["independent_samples", "clustered_subpopulations", "mild_train_test_population_shift"],
+            p=[0.45, 0.35, 0.20],
+        )
+    )
+    missingness_style = str(
+        rng.choice(
+            ["low_mcar", "high_mcar", "mar_heavy", "target_dependent", "block_group"],
+            p=[0.24, 0.14, 0.26, 0.16, 0.20],
+        )
+    )
+
+    difficulty_settings = {
+        "easy": {
+            "difficulty_score": 0.25,
+            "target_noise_range": (0.06, 0.12),
+            "mechanism_complexity": "simple",
+            "continuous_op_probs": [0.78, 0.10, 0.04, 0.04, 0.025, 0.015],
+            "binary_op_probs": [0.82, 0.13, 0.05],
+            "count_op_probs": [0.8, 0.15, 0.05],
+            "categorical_op_probs": [0.82, 0.18],
+        },
+        "medium": {
+            "difficulty_score": 0.55,
+            "target_noise_range": (0.13, 0.24),
+            "mechanism_complexity": "mixed",
+            "continuous_op_probs": [0.62, 0.14, 0.08, 0.08, 0.05, 0.03],
+            "binary_op_probs": [0.70, 0.20, 0.10],
+            "count_op_probs": [0.68, 0.22, 0.10],
+            "categorical_op_probs": [0.70, 0.30],
+        },
+        "hard": {
+            "difficulty_score": 0.85,
+            "target_noise_range": (0.24, 0.40),
+            "mechanism_complexity": "complex",
+            "continuous_op_probs": [0.45, 0.16, 0.10, 0.12, 0.10, 0.07],
+            "binary_op_probs": [0.54, 0.28, 0.18],
+            "count_op_probs": [0.52, 0.30, 0.18],
+            "categorical_op_probs": [0.58, 0.42],
+        },
+    }
+    sparsity_settings = {
+        "sparse": {
+            "dense_tail_prob": 0.08,
+            "sparse_parent_probs": [0.76, 0.24],
+            "hub_count_probs": [0.62, 0.28, 0.10],
+            "hub_strength_range": (1.8, 3.4),
+            "max_dense_parents": 4,
+        },
+        "dense": {
+            "dense_tail_prob": 0.28,
+            "sparse_parent_probs": [0.46, 0.54],
+            "hub_count_probs": [0.18, 0.44, 0.38],
+            "hub_strength_range": (2.6, 5.0),
+            "max_dense_parents": 5,
+        },
+    }
+    missingness_settings = {
+        "low_mcar": {
+            "missing_rate_multiplier": 0.55,
+            "mechanism_probs": [0.82, 0.08, 0.05, 0.05],
+        },
+        "high_mcar": {
+            "missing_rate_multiplier": 1.45,
+            "mechanism_probs": [0.72, 0.10, 0.08, 0.10],
+        },
+        "mar_heavy": {
+            "missing_rate_multiplier": 1.0,
+            "mechanism_probs": [0.08, 0.66, 0.10, 0.16],
+        },
+        "target_dependent": {
+            "missing_rate_multiplier": 0.95,
+            "mechanism_probs": [0.08, 0.10, 0.66, 0.16],
+        },
+        "block_group": {
+            "missing_rate_multiplier": 1.10,
+            "mechanism_probs": [0.08, 0.12, 0.10, 0.70],
+        },
+    }
+
+    difficulty_config = difficulty_settings[difficulty_level]
+    sparsity_config = sparsity_settings[graph_sparsity]
+    missingness_config = missingness_settings[missingness_style]
+    population_context = sample_population_context(
+        rng=rng,
+        n_samples=n_samples,
+        structure_type=population_structure,
+        difficulty_level=difficulty_level,
+    )
+    target_noise = float(rng.uniform(*difficulty_config["target_noise_range"]))
+    effective_missing_rate = float(
+        np.clip(missing_rate * missingness_config["missing_rate_multiplier"], 0.0, 0.6)
+    )
+
+    dag_prior_config = {
+        "dense_tail_prob": sparsity_config["dense_tail_prob"],
+        "sparse_parent_probs": sparsity_config["sparse_parent_probs"],
+        "hub_count_probs": sparsity_config["hub_count_probs"],
+        "hub_strength_range": sparsity_config["hub_strength_range"],
+        "max_dense_parents": sparsity_config["max_dense_parents"],
+        "continuous_op_probs": difficulty_config["continuous_op_probs"],
+        "binary_op_probs": difficulty_config["binary_op_probs"],
+        "count_op_probs": difficulty_config["count_op_probs"],
+        "categorical_op_probs": difficulty_config["categorical_op_probs"],
+    }
+
+    return {
+        "difficulty": difficulty_level,
+        "difficulty_score": difficulty_config["difficulty_score"],
+        "graph_sparsity": graph_sparsity,
+        "population_structure": population_structure,
+        "missingness_style": missingness_style,
+        "mechanism_complexity": difficulty_config["mechanism_complexity"],
+        "target_noise": target_noise,
+        "effective_missing_rate": effective_missing_rate,
+        "dag_prior_config": dag_prior_config,
+        "population_context": population_context,
+        "missingness_config": missingness_config,
+    }
 
 
 def discretize_values(
@@ -223,6 +407,86 @@ def make_true_categorical_feature(
     return observed_values, metadata
 
 
+def remap_discrete_latent_categories(
+    latent_feature: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Remap discrete latent categories into observed labels without changing signal."""
+    latent_codes, unique_levels = pd.factorize(pd.Series(latent_feature), sort=True)
+    n_categories = len(unique_levels)
+    label_mode = str(rng.choice(["string", "int"], p=[0.75, 0.25]))
+    category_labels, label_permutation = sample_permuted_category_labels(
+        rng=rng,
+        n_categories=n_categories,
+        label_mode=label_mode,
+    )
+    observed_values = np.array([category_labels[code] for code in latent_codes], dtype=object)
+    level_counts = np.bincount(latent_codes, minlength=n_categories)
+
+    return observed_values, {
+        "feature_type": CATEGORICAL,
+        "n_categories": n_categories,
+        "category_generation_mechanism": "latent_category_remap",
+        "label_mode": label_mode,
+        "category_labels": category_labels,
+        "label_permutation": label_permutation,
+        "observed_level_frequencies": {
+            category_labels[level_id]: float(level_counts[level_id] / max(1, len(observed_values)))
+            for level_id in range(n_categories)
+        },
+        "latent_category_values": [level.item() if hasattr(level, "item") else level for level in unique_levels.tolist()],
+    }
+
+
+def construct_observed_feature(
+    raw_feature: np.ndarray,
+    source_spec: NodeSpec,
+    rng: np.random.Generator,
+    categorical_fraction: float,
+    ordinal_fraction: float,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Form an observed feature while preserving latent family when appropriate."""
+    source_family = source_spec.node_family
+    metadata: dict[str, Any] = {
+        "source_node_family": source_family,
+        "source_node_op": source_spec.op_name,
+    }
+
+    if source_family == CONTINUOUS_FAMILY:
+        feature_type = choose_feature_type(
+            rng=rng,
+            categorical_fraction=categorical_fraction,
+            ordinal_fraction=ordinal_fraction,
+        )
+        metadata["feature_type"] = feature_type
+        if feature_type == CATEGORICAL:
+            n_categories = int(rng.integers(3, 9))
+            feature, categorical_metadata = make_true_categorical_feature(
+                latent_feature=raw_feature.astype(float, copy=False),
+                rng=rng,
+                n_categories=n_categories,
+            )
+            metadata.update(categorical_metadata)
+            return feature, metadata
+
+        warped_feature = warp_feature(raw_feature.astype(float, copy=False), rng)
+        metadata["numeric_transform"] = "warped"
+        if feature_type == ORDINAL_NUMERIC:
+            n_bins = int(rng.integers(3, 8))
+            metadata["n_bins"] = n_bins
+            return discretize_values(warped_feature, n_bins=n_bins), metadata
+        return warped_feature, metadata
+
+    if source_family == COUNT_FAMILY:
+        metadata["feature_type"] = ORDINAL_NUMERIC
+        metadata["numeric_transform"] = "identity_count"
+        return np.asarray(raw_feature).astype(int), metadata
+
+    feature, categorical_metadata = remap_discrete_latent_categories(raw_feature, rng)
+    metadata.update(categorical_metadata)
+    return feature, metadata
+
+
 def warp_feature(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Apply a mild nonlinear transform to imitate feature-scale distortions."""
     choice = str(rng.choice(["identity", "exp-ish", "log-ish", "square", "tanh"]))
@@ -278,6 +542,53 @@ def make_classification_target(
     cut_quantiles = np.cumsum(desired_class_probs)[:-1]
     cuts = np.quantile(z, cut_quantiles) if len(cut_quantiles) else np.array([])
     return np.digitize(z, cuts).astype(int)
+
+
+def encode_array_for_target_signal(
+    values: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Convert a latent node array of any family into a numeric target signal."""
+    return encode_series_for_signal(pd.Series(values), rng=rng)
+
+
+def make_target_from_node(
+    target_values: np.ndarray,
+    target_spec: NodeSpec,
+    rng: np.random.Generator,
+    target_noise: float,
+    n_classes: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Construct the observed target while preserving latent node type when feasible."""
+    if target_spec.node_family == BINARY_FAMILY and n_classes == 2:
+        return np.asarray(target_values).astype(int), {
+            "target_source_family": BINARY_FAMILY,
+            "target_generation_mode": "direct_binary_node",
+        }
+
+    if target_spec.node_family == CATEGORICAL_FAMILY:
+        target_codes, unique_levels = pd.factorize(pd.Series(target_values), sort=True)
+        if len(unique_levels) == n_classes:
+            return target_codes.astype(int), {
+                "target_source_family": CATEGORICAL_FAMILY,
+                "target_generation_mode": "direct_categorical_node",
+                "target_category_values": [
+                    level.item() if hasattr(level, "item") else level
+                    for level in unique_levels.tolist()
+                ],
+            }
+
+    latent_signal = encode_array_for_target_signal(target_values, rng=rng)
+    return make_classification_target(
+        latent_target=latent_signal,
+        rng=rng,
+        target_noise=target_noise,
+        n_classes=n_classes,
+        desired_class_probs=None,
+    ), {
+        "target_source_family": target_spec.node_family,
+        "target_generation_mode": "derived_from_latent_signal",
+    }
 
 
 def make_binary_target(
@@ -464,27 +775,42 @@ def inject_missing_values(
     latent_target: np.ndarray,
     y: pd.Series,
     feature_metadata: dict[str, dict[str, Any]],
+    mechanism_probs: list[float] | np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Apply mixed per-column missingness and return both masked data and metadata."""
     x = x.copy()
     source_x = x.copy()
     if missing_rate <= 0:
+        mechanism_names = ["mcar", "feature_dependent_mar", "target_dependent", "row_group_block"]
+        mechanism_probs_array = np.asarray(
+            mechanism_probs if mechanism_probs is not None else [0.25, 0.35, 0.2, 0.2],
+            dtype=float,
+        )
+        mechanism_probs_array = mechanism_probs_array / mechanism_probs_array.sum()
         return x, {
             "overall_missing_fraction": 0.0,
             "overall_masked_fraction": 0.0,
+            "mechanism_probabilities": {
+                mechanism_name: float(probability)
+                for mechanism_name, probability in zip(mechanism_names, mechanism_probs_array)
+            },
             "block_profiles": {},
             "columns": {},
         }
 
     mechanism_names = ["mcar", "feature_dependent_mar", "target_dependent", "row_group_block"]
-    mechanism_probs = np.array([0.25, 0.35, 0.2, 0.2], dtype=float)
+    mechanism_probs_array = np.asarray(
+        mechanism_probs if mechanism_probs is not None else [0.25, 0.35, 0.2, 0.2],
+        dtype=float,
+    )
+    mechanism_probs_array = mechanism_probs_array / mechanism_probs_array.sum()
     block_profiles: dict[str, dict[str, Any]] = {}
     column_metadata: dict[str, dict[str, Any]] = {}
     masked_fractions: list[float] = []
 
     for column_name in x.columns:
         base_rate = sample_column_missing_rate(rng=rng, global_missing_rate=missing_rate)
-        mechanism = str(rng.choice(mechanism_names, p=mechanism_probs))
+        mechanism = str(rng.choice(mechanism_names, p=mechanism_probs_array))
 
         if mechanism == "feature_dependent_mar":
             probabilities, mechanism_params = compute_feature_dependent_missingness(
@@ -547,6 +873,10 @@ def inject_missing_values(
     return x, {
         "overall_missing_fraction": float(x.isna().mean().mean()),
         "overall_masked_fraction": float(np.mean(masked_fractions)) if masked_fractions else 0.0,
+        "mechanism_probabilities": {
+            mechanism_name: float(probability)
+            for mechanism_name, probability in zip(mechanism_names, mechanism_probs_array)
+        },
         "block_profiles": {
             profile_id: profile["metadata"]
             for profile_id, profile in block_profiles.items()
@@ -593,6 +923,8 @@ def add_uninformative_features(
             "noise_kind": "shuffled_copy",
             "source_column": src,
         }
+        if "source_node_family" in src_metadata:
+            noise_metadata[col_name]["source_node_family"] = src_metadata["source_node_family"]
         if noise_metadata[col_name]["feature_type"] == ORDINAL_NUMERIC and "n_bins" in src_metadata:
             noise_metadata[col_name]["n_bins"] = src_metadata["n_bins"]
         if noise_metadata[col_name]["feature_type"] == CATEGORICAL:
@@ -629,13 +961,15 @@ def sample_weighted_nodes_without_replacement(
     return selected_nodes
 
 
-def choose_target_node(rng: np.random.Generator, specs: list[NodeSpec], n_roots: int) -> int:
+def choose_target_node(rng: np.random.Generator, specs: list[NodeSpec], n_roots: int, n_classes: int) -> int:
     """Choose a non-root target node with preference for graph-connected nodes."""
     all_node_ids = [spec.node_id for spec in specs]
     candidate_nodes = all_node_ids[n_roots:]
+    spec_by_node = {spec.node_id: spec for spec in specs}
     weights: dict[int, float] = {}
 
     for node_id in candidate_nodes:
+        spec = spec_by_node[node_id]
         n_ancestors = len(get_ancestors(specs, node_id))
         n_descendants = len(get_descendants(specs, node_id))
         distances = get_undirected_distances(specs, node_id)
@@ -644,7 +978,15 @@ def choose_target_node(rng: np.random.Generator, specs: list[NodeSpec], n_roots:
             for other_node_id, distance in distances.items()
             if other_node_id != node_id and distance <= 2
         )
-        weights[node_id] = 1.0 + (1.5 * n_ancestors) + (1.5 * n_descendants) + (0.75 * n_close_neighbors)
+        family_bonus = 0.0
+        if spec.node_family == BINARY_FAMILY and n_classes == 2:
+            family_bonus += 4.0
+        elif spec.node_family == CATEGORICAL_FAMILY and int(spec.family_metadata.get("n_categories", 0)) == n_classes:
+            family_bonus += 5.0
+        elif spec.node_family == COUNT_FAMILY:
+            family_bonus += 0.75
+
+        weights[node_id] = 1.0 + (1.5 * n_ancestors) + (1.5 * n_descendants) + (0.75 * n_close_neighbors) + family_bonus
 
     return sample_weighted_nodes_without_replacement(
         rng=rng,
@@ -737,8 +1079,13 @@ def generate_scm_classification_dataset(
 
     rng = np.random.default_rng(random_state)
 
-    difficulty = float(rng.uniform(0.2, 1.0))
-    target_noise = 0.1 + 0.35 * difficulty
+    regime = sample_dataset_regime(rng=rng, n_samples=n_samples, missing_rate=missing_rate)
+    difficulty = float(regime["difficulty_score"])
+    target_noise = float(regime["target_noise"])
+    effective_missing_rate = float(regime["effective_missing_rate"])
+    population_context = regime["population_context"]
+    dag_prior_config = regime["dag_prior_config"]
+    missingness_config = regime["missingness_config"]
 
     specs, graph_prior_metadata = sample_dag(
         rng=rng,
@@ -746,10 +1093,12 @@ def generate_scm_classification_dataset(
         n_roots=n_roots,
         n_samples=n_samples,
         return_metadata=True,
+        prior_config=dag_prior_config,
+        population_context=population_context,
     )
     node_values = evaluate_dag(specs, rng)
 
-    target_node = choose_target_node(rng=rng, specs=specs, n_roots=n_roots)
+    target_node = choose_target_node(rng=rng, specs=specs, n_roots=n_roots, n_classes=n_classes)
     feature_nodes, selection_summary = choose_feature_nodes(
         rng=rng,
         specs=specs,
@@ -757,52 +1106,31 @@ def generate_scm_classification_dataset(
         n_features=n_features,
     )
 
-    latent_target = node_values[target_node].copy()
+    spec_by_node = {spec.node_id: spec for spec in specs}
     x_dict: dict[str, np.ndarray] = {}
     feature_metadata: dict[str, dict[str, Any]] = {}
     for i, node_id in enumerate(feature_nodes):
         column_name = f"x{i}"
         raw_feature = node_values[node_id].copy()
-        feature_type = choose_feature_type(
+        feature, column_metadata = construct_observed_feature(
+            raw_feature=raw_feature,
+            source_spec=spec_by_node[node_id],
             rng=rng,
             categorical_fraction=categorical_fraction,
             ordinal_fraction=ordinal_fraction,
         )
-
-        column_metadata: dict[str, Any] = {
-            "feature_type": feature_type,
-            "source_node": node_id,
-            "informative": True,
-        }
-        if feature_type == CATEGORICAL:
-            n_categories = int(rng.integers(3, 9))
-            feature, categorical_metadata = make_true_categorical_feature(
-                latent_feature=raw_feature,
-                rng=rng,
-                n_categories=n_categories,
-            )
-            column_metadata.update(categorical_metadata)
-        else:
-            warped_feature = warp_feature(raw_feature, rng)
-            column_metadata["numeric_transform"] = "warped"
-            if feature_type == ORDINAL_NUMERIC:
-                n_bins = int(rng.integers(3, 8))
-                feature = discretize_values(warped_feature, n_bins=n_bins)
-                column_metadata["n_bins"] = n_bins
-            else:
-                feature = warped_feature
-
+        column_metadata.update({"source_node": node_id, "informative": True})
         x_dict[column_name] = feature
         feature_metadata[column_name] = column_metadata
 
     x = pd.DataFrame(x_dict)
 
-    y = make_classification_target(
-        latent_target=latent_target,
+    y, target_metadata = make_target_from_node(
+        target_values=node_values[target_node].copy(),
+        target_spec=spec_by_node[target_node],
         rng=rng,
         target_noise=target_noise,
         n_classes=n_classes,
-        desired_class_probs=None,
     )
 
     n_noise_features = int(round(uninformative_fraction * x.shape[1]))
@@ -831,10 +1159,11 @@ def generate_scm_classification_dataset(
     x, missingness_metadata = inject_missing_values(
         x,
         rng=rng,
-        missing_rate=missing_rate,
-        latent_target=latent_target,
+        missing_rate=effective_missing_rate,
+        latent_target=encode_array_for_target_signal(node_values[target_node], rng=rng),
         y=pd.Series(y, name="target"),
         feature_metadata=feature_metadata,
+        mechanism_probs=missingness_config["mechanism_probs"],
     )
 
     feature_type_counts = {
@@ -845,12 +1174,39 @@ def generate_scm_classification_dataset(
 
     info = {
         "target_node": target_node,
+        "target_node_family": spec_by_node[target_node].node_family,
         "feature_nodes": feature_nodes,
         "n_nodes": n_nodes,
         "n_roots": n_roots,
         "n_classes": n_classes,
         "difficulty": difficulty,
+        "difficulty_level": regime["difficulty"],
+        "dataset_regime": {
+            "difficulty": regime["difficulty"],
+            "difficulty_score": difficulty,
+            "graph_sparsity": regime["graph_sparsity"],
+            "population_structure": regime["population_structure"],
+            "missingness_style": regime["missingness_style"],
+            "mechanism_complexity": regime["mechanism_complexity"],
+            "target_noise": target_noise,
+            "effective_missing_rate": effective_missing_rate,
+            "dag_prior_config": dag_prior_config,
+            "population_metadata": {
+                "structure_type": population_context["structure_type"],
+                "n_groups": population_context["n_groups"],
+                "group_weights": population_context["group_weights"],
+                "group_counts": population_context["group_counts"],
+                "row_group_ids": population_context["row_group_ids"].tolist(),
+                "suggested_test_mask": population_context["suggested_test_mask"].tolist(),
+                "continuous_shift_scale": population_context["continuous_shift_scale"],
+                "binary_logit_shift_scale": population_context["binary_logit_shift_scale"],
+                "count_log_rate_shift_scale": population_context["count_log_rate_shift_scale"],
+                "categorical_logit_shift_scale": population_context["categorical_logit_shift_scale"],
+            },
+            "missingness_config": missingness_config,
+        },
         "missing_rate": missing_rate,
+        "effective_missing_rate": effective_missing_rate,
         "categorical_fraction": categorical_fraction,
         "ordinal_fraction": ordinal_fraction,
         "categorical_missing_as_category_fraction": categorical_missing_as_category_fraction,
@@ -861,8 +1217,10 @@ def generate_scm_classification_dataset(
             for class_id, class_fraction in pd.Series(y).value_counts(normalize=True).sort_index().items()
         },
         "graph_ops": [spec.op_name for spec in specs],
+        "node_families": {spec.node_id: spec.node_family for spec in specs},
         "graph_prior_metadata": graph_prior_metadata,
         "feature_selection_summary": selection_summary,
+        "target_metadata": target_metadata,
         "feature_type_counts": feature_type_counts,
         "feature_metadata": feature_metadata,
         "missingness_metadata": missingness_metadata,

@@ -12,9 +12,14 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .utils import make_random_weight_matrix, relu, sigmoid
+from .utils import make_random_weight_matrix, relu, sigmoid, standardize
 
 NodeOperator = Callable[[list[np.ndarray], np.random.Generator], np.ndarray]
+
+CONTINUOUS_FAMILY = "continuous"
+BINARY_FAMILY = "binary"
+COUNT_FAMILY = "count"
+CATEGORICAL_FAMILY = "categorical_producing"
 
 
 @dataclass
@@ -23,17 +28,196 @@ class NodeSpec:
 
     node_id: int
     parents: list[int]
+    node_family: str
     op_name: str
     op: NodeOperator
+    family_metadata: dict[str, Any]
 
 
-def make_root_op(n_samples: int, root_dist: str = "normal") -> NodeOperator:
+def encode_parent_array_for_mechanism(
+    x: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Convert continuous or discrete parent arrays into a standardized signal."""
+    values = np.asarray(x)
+
+    if np.issubdtype(values.dtype, np.bool_):
+        return standardize(values.astype(float))
+
+    if np.issubdtype(values.dtype, np.integer):
+        unique_values, inverse = np.unique(values, return_inverse=True)
+        if len(unique_values) <= 12:
+            category_effects = rng.normal(0.0, 1.0, size=len(unique_values))
+            return standardize(category_effects[inverse])
+        return standardize(values.astype(float))
+
+    return standardize(values.astype(float))
+
+
+def build_parent_design_matrix(
+    parents: list[np.ndarray],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Build a real-valued design matrix from mixed-family parent arrays."""
+    if not parents:
+        raise ValueError("Parent-based operators require at least one parent.")
+    return np.column_stack([encode_parent_array_for_mechanism(parent, rng) for parent in parents])
+
+
+def sample_discrete_probabilities(
+    rng: np.random.Generator,
+    n_categories: int,
+) -> np.ndarray:
+    """Sample uneven probabilities for categorical roots or thresholds."""
+    probs = rng.dirichlet(np.full(n_categories, float(rng.uniform(0.2, 1.0))))
+    if n_categories >= 3 and rng.uniform() < 0.7:
+        rare_id = int(rng.integers(n_categories))
+        probs[rare_id] *= float(rng.uniform(0.03, 0.3))
+        probs = probs / probs.sum()
+    return probs
+
+
+def sample_categorical_from_probs(
+    rng: np.random.Generator,
+    probs: np.ndarray,
+    n_samples: int,
+) -> np.ndarray:
+    """Sample categorical ids rowwise from a probability vector."""
+    return rng.choice(len(probs), size=n_samples, p=probs).astype(int)
+
+
+def sample_rowwise_categorical(
+    rng: np.random.Generator,
+    probs: np.ndarray,
+) -> np.ndarray:
+    """Sample one categorical id per row from a 2D probability table."""
+    cumulative = np.cumsum(probs, axis=1)
+    draws = rng.uniform(size=probs.shape[0])[:, None]
+    return (draws > cumulative[:, :-1]).sum(axis=1).astype(int)
+
+
+def sample_population_group_offsets(
+    rng: np.random.Generator,
+    population_context: dict[str, Any] | None,
+    scale: float,
+    n_outputs: int = 1,
+) -> np.ndarray | None:
+    """Sample centered group offsets for a population-structured regime."""
+    if not population_context or scale <= 0:
+        return None
+
+    row_group_ids = np.asarray(population_context.get("row_group_ids", []), dtype=int)
+    if row_group_ids.size == 0:
+        return None
+
+    n_groups = int(population_context.get("n_groups", int(row_group_ids.max()) + 1))
+    offsets = rng.normal(0.0, scale, size=(n_groups, n_outputs))
+    offsets -= offsets.mean(axis=0, keepdims=True)
+
+    if population_context.get("structure_type") == "mild_train_test_shift":
+        drift = np.linspace(-0.5 * scale, 0.5 * scale, n_groups, dtype=float)[:, None]
+        offsets += drift
+
+    return offsets[row_group_ids]
+
+
+def make_root_op(
+    n_samples: int,
+    root_dist: str = "normal",
+    population_context: dict[str, Any] | None = None,
+) -> NodeOperator:
     """Build an operator that samples root-node values from a base distribution."""
 
     def op(_parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
         if root_dist == "uniform":
-            return rng.uniform(-2.0, 2.0, size=n_samples)
-        return rng.normal(0.0, 1.0, size=n_samples)
+            values = rng.uniform(-2.0, 2.0, size=n_samples)
+        else:
+            values = rng.normal(0.0, 1.0, size=n_samples)
+
+        row_offsets = sample_population_group_offsets(
+            rng=rng,
+            population_context=population_context,
+            scale=float(population_context.get("continuous_shift_scale", 0.0)) if population_context else 0.0,
+        )
+        if row_offsets is not None:
+            values = values + row_offsets[:, 0]
+        return values
+
+    return op
+
+
+def make_binary_root_op(
+    n_samples: int,
+    base_rate: float,
+    population_context: dict[str, Any] | None = None,
+) -> NodeOperator:
+    """Sample a binary root node from a Bernoulli distribution."""
+
+    def op(_parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        logits = np.full(n_samples, float(np.log(base_rate / max(1e-8, 1.0 - base_rate))), dtype=float)
+        row_offsets = sample_population_group_offsets(
+            rng=rng,
+            population_context=population_context,
+            scale=float(population_context.get("binary_logit_shift_scale", 0.0)) if population_context else 0.0,
+        )
+        if row_offsets is not None:
+            logits = logits + row_offsets[:, 0]
+        probs = sigmoid(logits)
+        return rng.binomial(1, probs).astype(int)
+
+    return op
+
+
+def make_count_root_op(
+    n_samples: int,
+    distribution: str,
+    base_rate: float,
+    dispersion: float | None = None,
+    population_context: dict[str, Any] | None = None,
+) -> NodeOperator:
+    """Sample a count root node from a Poisson-like family."""
+
+    def op(_parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        log_rate = np.full(n_samples, np.log(base_rate), dtype=float)
+        row_offsets = sample_population_group_offsets(
+            rng=rng,
+            population_context=population_context,
+            scale=float(population_context.get("count_log_rate_shift_scale", 0.0)) if population_context else 0.0,
+        )
+        if row_offsets is not None:
+            log_rate = log_rate + row_offsets[:, 0]
+        rate = np.exp(np.clip(log_rate, -3.0, 3.0))
+        if distribution == "negative_binomial":
+            assert dispersion is not None
+            lam = rng.gamma(shape=dispersion, scale=rate / dispersion)
+            return rng.poisson(lam).astype(int)
+        return rng.poisson(rate).astype(int)
+
+    return op
+
+
+def make_categorical_root_op(
+    n_samples: int,
+    probs: np.ndarray,
+    population_context: dict[str, Any] | None = None,
+) -> NodeOperator:
+    """Sample a categorical root node from fixed category probabilities."""
+
+    def op(_parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        row_offsets = sample_population_group_offsets(
+            rng=rng,
+            population_context=population_context,
+            scale=float(population_context.get("categorical_logit_shift_scale", 0.0)) if population_context else 0.0,
+            n_outputs=len(probs),
+        )
+        if row_offsets is None:
+            return sample_categorical_from_probs(rng=rng, probs=probs, n_samples=n_samples)
+
+        logits = np.log(np.clip(probs, 1e-8, 1.0))[None, :] + row_offsets
+        logits = logits - logits.max(axis=1, keepdims=True)
+        row_probs = np.exp(logits)
+        row_probs = row_probs / row_probs.sum(axis=1, keepdims=True)
+        return sample_rowwise_categorical(rng=rng, probs=row_probs)
 
     return op
 
@@ -42,9 +226,10 @@ def linear_op(noise_scale: float = 0.1) -> NodeOperator:
     """Build a linear parent-combination operator with additive Gaussian noise."""
 
     def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
-        w = rng.normal(0.0, 1.0, size=len(parents))
-        y = sum(wi * pi for wi, pi in zip(w, parents))
-        y += rng.normal(0.0, noise_scale, size=y.shape[0])
+        x = build_parent_design_matrix(parents, rng)
+        w = rng.normal(0.0, 1.0, size=x.shape[1])
+        y = x @ w
+        y += rng.normal(0.0, noise_scale, size=x.shape[0])
         return y
 
     return op
@@ -54,7 +239,7 @@ def simple_nonlinear_op(kind: str, noise_scale: float = 0.05) -> NodeOperator:
     """Build a lightweight nonlinear rule around a weighted parent sum."""
 
     def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
-        x = np.column_stack(parents)
+        x = build_parent_design_matrix(parents, rng)
         weights = rng.normal(0.0, 1.0, size=x.shape[1])
         z = x @ weights
 
@@ -78,7 +263,7 @@ def nonlinear_mlp_op(hidden_dim: int = 8, noise_scale: float = 0.05) -> NodeOper
     """Build a small random one-hidden-layer neural network operator."""
 
     def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
-        x = np.column_stack(parents)
+        x = build_parent_design_matrix(parents, rng)
         w1 = make_random_weight_matrix(rng, x.shape[1], hidden_dim, scale=1.2)
         b1 = rng.normal(0.0, 0.5, size=hidden_dim)
         w2 = make_random_weight_matrix(rng, hidden_dim, 1, scale=1.0).reshape(-1)
@@ -106,7 +291,7 @@ def tree_like_op(noise_scale: float = 0.05) -> NodeOperator:
     """Build a simple threshold-based operator that mimics shallow tree rules."""
 
     def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
-        x = np.column_stack(parents)
+        x = build_parent_design_matrix(parents, rng)
         n_samples = x.shape[0]
 
         feature_idx = rng.integers(0, x.shape[1], size=min(3, x.shape[1]))
@@ -123,6 +308,88 @@ def tree_like_op(noise_scale: float = 0.05) -> NodeOperator:
 
         y = leaf_values[leaf_id] + rng.normal(0.0, noise_scale, size=n_samples)
         return y
+
+    return op
+
+
+def binary_op(kind: str, noise_scale: float = 0.1) -> NodeOperator:
+    """Build a binary node via parent-conditioned Bernoulli logits."""
+
+    def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        x = build_parent_design_matrix(parents, rng)
+        weights = rng.normal(0.0, 1.0, size=x.shape[1])
+        logits = x @ weights
+
+        if kind == "nonlinear":
+            logits = np.tanh(logits)
+        elif kind == "interaction" and x.shape[1] >= 2:
+            feature_ids = rng.choice(x.shape[1], size=2, replace=False)
+            logits = logits + 0.75 * (x[:, feature_ids[0]] * x[:, feature_ids[1]])
+
+        logits = logits + rng.normal(0.0, noise_scale, size=x.shape[0])
+        probs = sigmoid(logits)
+        return rng.binomial(1, probs).astype(int)
+
+    return op
+
+
+def count_op(
+    kind: str,
+    distribution: str,
+    noise_scale: float = 0.08,
+    dispersion: float | None = None,
+) -> NodeOperator:
+    """Build a count node from parent-conditioned Poisson or Gamma-Poisson rates."""
+
+    def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        x = build_parent_design_matrix(parents, rng)
+        weights = rng.normal(0.0, 0.8, size=x.shape[1])
+        eta = x @ weights
+
+        if kind == "nonlinear":
+            eta = np.tanh(eta) + 0.5 * eta
+        elif kind == "interaction" and x.shape[1] >= 2:
+            feature_ids = rng.choice(x.shape[1], size=2, replace=False)
+            eta = eta + 0.35 * (x[:, feature_ids[0]] * x[:, feature_ids[1]])
+
+        eta = eta + rng.normal(0.0, noise_scale, size=x.shape[0])
+        rate = np.exp(np.clip(eta, -2.5, 2.5)) + 0.1
+
+        if distribution == "negative_binomial":
+            assert dispersion is not None
+            lam = rng.gamma(shape=dispersion, scale=rate / dispersion)
+            return rng.poisson(lam).astype(int)
+        return rng.poisson(rate).astype(int)
+
+    return op
+
+
+def categorical_op(
+    kind: str,
+    n_categories: int,
+    noise_scale: float = 0.08,
+) -> NodeOperator:
+    """Build a discrete latent categorical node from parent-conditioned scores."""
+
+    def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        x = build_parent_design_matrix(parents, rng)
+
+        if kind == "softmax":
+            weights = rng.normal(0.0, 0.9, size=(x.shape[1], n_categories))
+            bias = rng.normal(0.0, 0.4, size=n_categories)
+            logits = x @ weights + bias
+            logits += rng.normal(0.0, noise_scale, size=logits.shape)
+            logits = logits - logits.max(axis=1, keepdims=True)
+            probs = np.exp(logits)
+            probs = probs / probs.sum(axis=1, keepdims=True)
+            return sample_rowwise_categorical(rng=rng, probs=probs)
+
+        weights = rng.normal(0.0, 1.0, size=x.shape[1])
+        scores = x @ weights + rng.normal(0.0, noise_scale, size=x.shape[0])
+        level_probs = sample_discrete_probabilities(rng=rng, n_categories=n_categories)
+        cut_quantiles = np.cumsum(level_probs)[:-1]
+        cuts = np.quantile(scores, cut_quantiles) if len(cut_quantiles) else np.array([])
+        return np.digitize(scores, cuts).astype(int)
 
     return op
 
@@ -255,32 +522,180 @@ def sample_node_operator(
     rng: np.random.Generator,
     n_samples: int,
     n_parents: int,
-) -> tuple[str, NodeOperator]:
-    """Sample node mechanisms from a simple-first prior."""
-    if n_parents == 0:
-        root_dist = str(rng.choice(["normal", "uniform"], p=[0.85, 0.15]))
-        return f"root_{root_dist}", make_root_op(n_samples=n_samples, root_dist=root_dist)
+    node_family: str,
+    prior_config: dict[str, Any] | None = None,
+    population_context: dict[str, Any] | None = None,
+) -> tuple[str, NodeOperator, dict[str, Any]]:
+    """Sample a valid family-specific mechanism and metadata for one node."""
+    prior_config = prior_config or {}
 
-    op_name = str(
-        rng.choice(
-            ["linear", "nonlinear_tanh", "nonlinear_sin", "nonlinear_interaction", "mlp", "tree"],
-            p=[0.62, 0.14, 0.08, 0.08, 0.05, 0.03],
+    if node_family == CONTINUOUS_FAMILY:
+        if n_parents == 0:
+            root_dist_options = ["normal", "uniform"]
+            root_dist_probs = np.asarray(
+                prior_config.get("continuous_root_dist_probs", [0.85, 0.15]),
+                dtype=float,
+            )
+            root_dist_probs = root_dist_probs / root_dist_probs.sum()
+            root_dist = str(rng.choice(root_dist_options, p=root_dist_probs))
+            return (
+                f"root_{root_dist}",
+                make_root_op(n_samples=n_samples, root_dist=root_dist, population_context=population_context),
+                {"root_dist": root_dist},
+            )
+
+        continuous_op_options = [
+            "linear",
+            "nonlinear_tanh",
+            "nonlinear_sin",
+            "nonlinear_interaction",
+            "mlp",
+            "tree",
+        ]
+        op_name = str(
+            rng.choice(
+                continuous_op_options,
+                p=np.asarray(prior_config.get("continuous_op_probs", [0.62, 0.14, 0.08, 0.08, 0.05, 0.03]), dtype=float)
+                / np.sum(np.asarray(prior_config.get("continuous_op_probs", [0.62, 0.14, 0.08, 0.08, 0.05, 0.03]), dtype=float)),
+            )
         )
-    )
-    if op_name == "linear":
-        return op_name, linear_op(noise_scale=float(rng.uniform(0.02, 0.18)))
-    if op_name == "nonlinear_tanh":
-        return op_name, simple_nonlinear_op(kind="tanh", noise_scale=float(rng.uniform(0.02, 0.12)))
-    if op_name == "nonlinear_sin":
-        return op_name, simple_nonlinear_op(kind="sin", noise_scale=float(rng.uniform(0.02, 0.12)))
-    if op_name == "nonlinear_interaction":
-        return op_name, simple_nonlinear_op(kind="interaction", noise_scale=float(rng.uniform(0.02, 0.12)))
-    if op_name == "tree":
-        return op_name, tree_like_op(noise_scale=float(rng.uniform(0.01, 0.08)))
+        if op_name == "linear":
+            noise_scale = float(rng.uniform(0.02, 0.18))
+            return op_name, linear_op(noise_scale=noise_scale), {"noise_scale": noise_scale}
+        if op_name == "nonlinear_tanh":
+            noise_scale = float(rng.uniform(0.02, 0.12))
+            return op_name, simple_nonlinear_op(kind="tanh", noise_scale=noise_scale), {"noise_scale": noise_scale}
+        if op_name == "nonlinear_sin":
+            noise_scale = float(rng.uniform(0.02, 0.12))
+            return op_name, simple_nonlinear_op(kind="sin", noise_scale=noise_scale), {"noise_scale": noise_scale}
+        if op_name == "nonlinear_interaction":
+            noise_scale = float(rng.uniform(0.02, 0.12))
+            return (
+                op_name,
+                simple_nonlinear_op(kind="interaction", noise_scale=noise_scale),
+                {"noise_scale": noise_scale},
+            )
+        if op_name == "tree":
+            noise_scale = float(rng.uniform(0.01, 0.08))
+            return op_name, tree_like_op(noise_scale=noise_scale), {"noise_scale": noise_scale}
 
-    return op_name, nonlinear_mlp_op(
-        hidden_dim=int(rng.integers(4, 10)),
-        noise_scale=float(rng.uniform(0.01, 0.08)),
+        hidden_dim = int(rng.integers(4, 10))
+        noise_scale = float(rng.uniform(0.01, 0.08))
+        return (
+            op_name,
+            nonlinear_mlp_op(hidden_dim=hidden_dim, noise_scale=noise_scale),
+            {"hidden_dim": hidden_dim, "noise_scale": noise_scale},
+        )
+
+    if node_family == BINARY_FAMILY:
+        if n_parents == 0:
+            base_rate = float(rng.uniform(0.15, 0.85))
+            return (
+                "root_binary",
+                make_binary_root_op(
+                    n_samples=n_samples,
+                    base_rate=base_rate,
+                    population_context=population_context,
+                ),
+                {"base_rate": base_rate},
+            )
+
+        binary_op_options = ["binary_logit", "binary_nonlinear", "binary_interaction"]
+        binary_op_probs = np.asarray(prior_config.get("binary_op_probs", [0.7, 0.2, 0.1]), dtype=float)
+        binary_op_probs = binary_op_probs / binary_op_probs.sum()
+        op_name = str(rng.choice(binary_op_options, p=binary_op_probs))
+        noise_scale = float(rng.uniform(0.04, 0.18))
+        kind = {
+            "binary_logit": "linear",
+            "binary_nonlinear": "nonlinear",
+            "binary_interaction": "interaction",
+        }[op_name]
+        return op_name, binary_op(kind=kind, noise_scale=noise_scale), {"noise_scale": noise_scale}
+
+    if node_family == COUNT_FAMILY:
+        count_distribution_options = ["poisson", "negative_binomial"]
+        count_distribution_probs = np.asarray(
+            prior_config.get("count_distribution_probs", [0.7, 0.3]),
+            dtype=float,
+        )
+        count_distribution_probs = count_distribution_probs / count_distribution_probs.sum()
+        distribution = str(rng.choice(count_distribution_options, p=count_distribution_probs))
+        dispersion = float(rng.uniform(1.5, 5.5)) if distribution == "negative_binomial" else None
+        if n_parents == 0:
+            base_rate = float(rng.uniform(0.8, 6.0))
+            return (
+                f"root_{distribution}",
+                make_count_root_op(
+                    n_samples=n_samples,
+                    distribution=distribution,
+                    base_rate=base_rate,
+                    dispersion=dispersion,
+                    population_context=population_context,
+                ),
+                {"distribution": distribution, "base_rate": base_rate, "dispersion": dispersion},
+            )
+
+        count_op_options = ["count_linear", "count_nonlinear", "count_interaction"]
+        count_op_probs = np.asarray(prior_config.get("count_op_probs", [0.68, 0.22, 0.1]), dtype=float)
+        count_op_probs = count_op_probs / count_op_probs.sum()
+        op_name = str(rng.choice(count_op_options, p=count_op_probs))
+        noise_scale = float(rng.uniform(0.03, 0.12))
+        kind = {
+            "count_linear": "linear",
+            "count_nonlinear": "nonlinear",
+            "count_interaction": "interaction",
+        }[op_name]
+        return (
+            op_name,
+            count_op(kind=kind, distribution=distribution, noise_scale=noise_scale, dispersion=dispersion),
+            {"distribution": distribution, "noise_scale": noise_scale, "dispersion": dispersion},
+        )
+
+    n_categories = int(rng.integers(3, 7))
+    if n_parents == 0:
+        probs = sample_discrete_probabilities(rng=rng, n_categories=n_categories)
+        return (
+            "root_categorical",
+            make_categorical_root_op(
+                n_samples=n_samples,
+                probs=probs,
+                population_context=population_context,
+            ),
+            {"n_categories": n_categories, "base_probabilities": [float(prob) for prob in probs]},
+        )
+
+    categorical_op_options = ["categorical_softmax", "categorical_threshold"]
+    categorical_op_probs = np.asarray(prior_config.get("categorical_op_probs", [0.7, 0.3]), dtype=float)
+    categorical_op_probs = categorical_op_probs / categorical_op_probs.sum()
+    op_name = str(rng.choice(categorical_op_options, p=categorical_op_probs))
+    noise_scale = float(rng.uniform(0.03, 0.12))
+    kind = "softmax" if op_name == "categorical_softmax" else "threshold"
+    return (
+        op_name,
+        categorical_op(kind=kind, n_categories=n_categories, noise_scale=noise_scale),
+        {"n_categories": n_categories, "noise_scale": noise_scale},
+    )
+
+
+def sample_node_family(
+    rng: np.random.Generator,
+    n_parents: int,
+    prior_config: dict[str, Any] | None = None,
+) -> str:
+    """Sample a latent node family from a structured prior."""
+    prior_config = prior_config or {}
+    family_options = [CONTINUOUS_FAMILY, BINARY_FAMILY, COUNT_FAMILY, CATEGORICAL_FAMILY]
+    if n_parents == 0:
+        family_probs = np.asarray(prior_config.get("root_family_probs", [0.5, 0.2, 0.18, 0.12]), dtype=float)
+        family_probs = family_probs / family_probs.sum()
+        return str(
+            rng.choice(family_options, p=family_probs)
+        )
+
+    family_probs = np.asarray(prior_config.get("non_root_family_probs", [0.46, 0.22, 0.18, 0.14]), dtype=float)
+    family_probs = family_probs / family_probs.sum()
+    return str(
+        rng.choice(family_options, p=family_probs)
     )
 
 
@@ -295,9 +710,13 @@ def summarize_sampled_dag(
     children = build_children_map(specs)
     parent_counts = {spec.node_id: len(spec.parents) for spec in specs}
     mechanism_choices = {spec.node_id: spec.op_name for spec in specs}
+    family_choices = {spec.node_id: spec.node_family for spec in specs}
     mechanism_counts: dict[str, int] = {}
+    family_counts: dict[str, int] = {}
     for op_name in mechanism_choices.values():
         mechanism_counts[op_name] = mechanism_counts.get(op_name, 0) + 1
+    for node_family in family_choices.values():
+        family_counts[node_family] = family_counts.get(node_family, 0) + 1
 
     edge_count = sum(parent_counts.values())
     local_edge_count = sum(
@@ -320,6 +739,9 @@ def summarize_sampled_dag(
         "hub_out_degrees": {node_id: len(children[node_id]) for node_id in hub_nodes},
         "dense_nodes": dense_nodes,
         "parent_counts": parent_counts,
+        "family_choices": family_choices,
+        "family_counts": family_counts,
+        "family_metadata": {spec.node_id: spec.family_metadata for spec in specs},
         "mechanism_choices": mechanism_choices,
         "mechanism_counts": mechanism_counts,
         "edge_count": edge_count,
@@ -334,22 +756,64 @@ def sample_dag(
     n_roots: int,
     n_samples: int,
     return_metadata: bool = False,
+    prior_config: dict[str, Any] | None = None,
+    population_context: dict[str, Any] | None = None,
 ) -> list[NodeSpec] | tuple[list[NodeSpec], dict[str, Any]]:
     """Sample a structured DAG prior with layers, sparsity, hubs, and biased mechanisms."""
+    prior_config = prior_config or {}
     specs: list[NodeSpec] = []
 
     layer_assignments = sample_layer_assignments(rng=rng, n_nodes=n_nodes, n_roots=n_roots)
-    hub_nodes, hub_strengths = sample_hub_nodes(rng=rng, layer_assignments=layer_assignments)
+    hub_count_weights = np.asarray(prior_config.get("hub_count_probs", [1.0, 1.0, 1.0]), dtype=float)
+    hub_count_weights = hub_count_weights / hub_count_weights.sum()
+    max_hubs = min(3, sum(layer_id <= 1 for layer_id in layer_assignments))
+    if max_hubs > 0:
+        candidate_nodes = [node_id for node_id, layer_id in enumerate(layer_assignments) if layer_id <= 1]
+        hub_count_options = np.arange(1, max_hubs + 1)
+        hub_choice_probs = hub_count_weights[:max_hubs] / hub_count_weights[:max_hubs].sum()
+        n_hubs = int(rng.choice(hub_count_options, p=hub_choice_probs))
+        hub_nodes = sorted(rng.choice(candidate_nodes, size=n_hubs, replace=False).tolist())
+        strength_low, strength_high = prior_config.get("hub_strength_range", (2.0, 4.5))
+        hub_strengths = {node_id: float(rng.uniform(strength_low, strength_high)) for node_id in hub_nodes}
+    else:
+        hub_nodes, hub_strengths = [], {}
     dense_nodes: list[int] = []
 
     for node_id in range(n_nodes):
         max_possible_parents = node_id
         if node_id < n_roots:
-            op_name, op = sample_node_operator(rng=rng, n_samples=n_samples, n_parents=0)
-            specs.append(NodeSpec(node_id=node_id, parents=[], op_name=op_name, op=op))
+            node_family = sample_node_family(rng=rng, n_parents=0, prior_config=prior_config)
+            op_name, op, family_metadata = sample_node_operator(
+                rng=rng,
+                n_samples=n_samples,
+                n_parents=0,
+                node_family=node_family,
+                prior_config=prior_config,
+                population_context=population_context,
+            )
+            specs.append(
+                NodeSpec(
+                    node_id=node_id,
+                    parents=[],
+                    node_family=node_family,
+                    op_name=op_name,
+                    op=op,
+                    family_metadata=family_metadata,
+                )
+            )
             continue
 
-        n_parents, is_dense = sample_parent_count(rng=rng, max_possible_parents=max_possible_parents)
+        dense_tail_prob = float(prior_config.get("dense_tail_prob", 0.14))
+        sparse_parent_probs = np.asarray(prior_config.get("sparse_parent_probs", [0.62, 0.38]), dtype=float)
+        sparse_parent_probs = sparse_parent_probs / sparse_parent_probs.sum()
+        use_dense_tail = bool(rng.uniform() < dense_tail_prob)
+        if use_dense_tail and max_possible_parents >= 3:
+            n_parents = int(rng.integers(3, min(int(prior_config.get("max_dense_parents", 5)), max_possible_parents) + 1))
+            is_dense = True
+        else:
+            sparse_options = np.arange(1, min(2, max_possible_parents) + 1)
+            n_parents = int(rng.choice(sparse_options, p=sparse_parent_probs[: len(sparse_options)] / sparse_parent_probs[: len(sparse_options)].sum()))
+            is_dense = False
         parents = sample_weighted_parents(
             rng=rng,
             node_id=node_id,
@@ -360,8 +824,25 @@ def sample_dag(
         if is_dense:
             dense_nodes.append(node_id)
 
-        op_name, op = sample_node_operator(rng=rng, n_samples=n_samples, n_parents=len(parents))
-        specs.append(NodeSpec(node_id=node_id, parents=parents, op_name=op_name, op=op))
+        node_family = sample_node_family(rng=rng, n_parents=len(parents), prior_config=prior_config)
+        op_name, op, family_metadata = sample_node_operator(
+            rng=rng,
+            n_samples=n_samples,
+            n_parents=len(parents),
+            node_family=node_family,
+            prior_config=prior_config,
+            population_context=population_context,
+        )
+        specs.append(
+            NodeSpec(
+                node_id=node_id,
+                parents=parents,
+                node_family=node_family,
+                op_name=op_name,
+                op=op,
+                family_metadata=family_metadata,
+            )
+        )
 
     metadata = summarize_sampled_dag(
         specs=specs,
