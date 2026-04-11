@@ -168,8 +168,7 @@ def make_true_categorical_feature(
     latent_feature: np.ndarray,
     rng: np.random.Generator,
     n_categories: int,
-    apply_target_effect: bool,
-) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+) -> tuple[np.ndarray, dict[str, Any]]:
     """Project a latent numeric feature into a true categorical column."""
     mechanism = str(rng.choice(["rank", "center_out", "sinusoidal"]))
     z = standardize(latent_feature)
@@ -203,20 +202,6 @@ def make_true_categorical_feature(
         label_mode=label_mode,
     )
     observed_values = np.array([category_labels[category_id] for category_id in latent_categories], dtype=object)
-
-    target_effect_vector = np.zeros(n_categories, dtype=float)
-    if apply_target_effect:
-        effect_scale = float(rng.uniform(0.15, 1.0))
-        target_effect_vector = rng.normal(0.0, effect_scale, size=n_categories)
-        sparsity = float(rng.uniform(0.35, 0.8))
-        keep_mask = rng.uniform(size=n_categories) < sparsity
-        if not keep_mask.any():
-            keep_mask[int(rng.integers(n_categories))] = True
-        target_effect_vector *= keep_mask
-        observed_level_freq = level_counts / max(1, level_counts.sum())
-        target_effect_vector -= float(np.dot(target_effect_vector, observed_level_freq))
-
-    target_effect = target_effect_vector[latent_categories]
     observed_level_frequencies = {
         category_labels[level_id]: float(level_counts[level_id] / max(1, len(observed_values)))
         for level_id in range(n_categories)
@@ -231,16 +216,11 @@ def make_true_categorical_feature(
         "label_permutation": label_permutation,
         "level_probabilities": [float(prob) for prob in level_probs],
         "observed_level_frequencies": observed_level_frequencies,
-        "target_effect_applied": apply_target_effect,
-        "category_target_effects": {
-            category_labels[level_id]: float(target_effect_vector[level_id])
-            for level_id in range(n_categories)
-        },
     }
     if mechanism == "sinusoidal":
         metadata["mechanism_frequency"] = frequency
 
-    return observed_values, target_effect, metadata
+    return observed_values, metadata
 
 
 def warp_feature(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -733,7 +713,6 @@ def generate_scm_classification_dataset(
     uninformative_fraction: float = 0.2,
     categorical_fraction: float = 0.25,
     ordinal_fraction: float = 0.25,
-    categorical_target_effect_fraction: float = 0.35,
     categorical_missing_as_category_fraction: float = 0.3,
     random_state: int = 0,
     n_classes: int = 2,
@@ -753,8 +732,6 @@ def generate_scm_classification_dataset(
         raise ValueError("ordinal_fraction must be in [0, 1].")
     if categorical_fraction + ordinal_fraction > 1.0:
         raise ValueError("categorical_fraction + ordinal_fraction must be at most 1.")
-    if not 0.0 <= categorical_target_effect_fraction <= 1.0:
-        raise ValueError("categorical_target_effect_fraction must be in [0, 1].")
     if not 0.0 <= categorical_missing_as_category_fraction <= 1.0:
         raise ValueError("categorical_missing_as_category_fraction must be in [0, 1].")
 
@@ -763,11 +740,12 @@ def generate_scm_classification_dataset(
     difficulty = float(rng.uniform(0.2, 1.0))
     target_noise = 0.1 + 0.35 * difficulty
 
-    specs = sample_dag(
+    specs, graph_prior_metadata = sample_dag(
         rng=rng,
         n_nodes=n_nodes,
         n_roots=n_roots,
         n_samples=n_samples,
+        return_metadata=True,
     )
     node_values = evaluate_dag(specs, rng)
 
@@ -798,14 +776,11 @@ def generate_scm_classification_dataset(
         }
         if feature_type == CATEGORICAL:
             n_categories = int(rng.integers(3, 9))
-            apply_target_effect = bool(rng.uniform() < categorical_target_effect_fraction)
-            feature, target_effect, categorical_metadata = make_true_categorical_feature(
+            feature, categorical_metadata = make_true_categorical_feature(
                 latent_feature=raw_feature,
                 rng=rng,
                 n_categories=n_categories,
-                apply_target_effect=apply_target_effect,
             )
-            latent_target = latent_target + target_effect
             column_metadata.update(categorical_metadata)
         else:
             warped_feature = warp_feature(raw_feature, rng)
@@ -878,7 +853,6 @@ def generate_scm_classification_dataset(
         "missing_rate": missing_rate,
         "categorical_fraction": categorical_fraction,
         "ordinal_fraction": ordinal_fraction,
-        "categorical_target_effect_fraction": categorical_target_effect_fraction,
         "categorical_missing_as_category_fraction": categorical_missing_as_category_fraction,
         "uninformative_fraction": uninformative_fraction,
         "class_balance": float(np.mean(y)) if n_classes == 2 else None,
@@ -887,6 +861,7 @@ def generate_scm_classification_dataset(
             for class_id, class_fraction in pd.Series(y).value_counts(normalize=True).sort_index().items()
         },
         "graph_ops": [spec.op_name for spec in specs],
+        "graph_prior_metadata": graph_prior_metadata,
         "feature_selection_summary": selection_summary,
         "feature_type_counts": feature_type_counts,
         "feature_metadata": feature_metadata,
@@ -909,7 +884,6 @@ def generate_scm_binary_classification_dataset(
     uninformative_fraction: float = 0.2,
     categorical_fraction: float = 0.25,
     ordinal_fraction: float = 0.25,
-    categorical_target_effect_fraction: float = 0.35,
     categorical_missing_as_category_fraction: float = 0.3,
     random_state: int = 0,
     n_classes: int = 2,
@@ -924,7 +898,6 @@ def generate_scm_binary_classification_dataset(
         uninformative_fraction=uninformative_fraction,
         categorical_fraction=categorical_fraction,
         ordinal_fraction=ordinal_fraction,
-        categorical_target_effect_fraction=categorical_target_effect_fraction,
         categorical_missing_as_category_fraction=categorical_missing_as_category_fraction,
         random_state=random_state,
         n_classes=n_classes,

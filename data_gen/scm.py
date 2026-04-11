@@ -8,7 +8,7 @@ structure and node values, not for tabular observation assembly.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -45,6 +45,30 @@ def linear_op(noise_scale: float = 0.1) -> NodeOperator:
         w = rng.normal(0.0, 1.0, size=len(parents))
         y = sum(wi * pi for wi, pi in zip(w, parents))
         y += rng.normal(0.0, noise_scale, size=y.shape[0])
+        return y
+
+    return op
+
+
+def simple_nonlinear_op(kind: str, noise_scale: float = 0.05) -> NodeOperator:
+    """Build a lightweight nonlinear rule around a weighted parent sum."""
+
+    def op(parents: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+        x = np.column_stack(parents)
+        weights = rng.normal(0.0, 1.0, size=x.shape[1])
+        z = x @ weights
+
+        if kind == "sin":
+            y = np.sin(z)
+        elif kind == "interaction":
+            y = np.tanh(z)
+            if x.shape[1] >= 2:
+                feature_ids = rng.choice(x.shape[1], size=2, replace=False)
+                y += 0.5 * np.tanh(x[:, feature_ids[0]] * x[:, feature_ids[1]])
+        else:
+            y = np.tanh(z)
+
+        y += rng.normal(0.0, noise_scale, size=x.shape[0])
         return y
 
     return op
@@ -103,45 +127,251 @@ def tree_like_op(noise_scale: float = 0.05) -> NodeOperator:
     return op
 
 
+def sample_layer_assignments(
+    rng: np.random.Generator,
+    n_nodes: int,
+    n_roots: int,
+) -> list[int]:
+    """Assign nodes to monotone layers to induce local graph structure."""
+    if n_nodes <= 0:
+        return []
+
+    remaining_nodes = max(0, n_nodes - n_roots)
+    if remaining_nodes == 0:
+        return [0] * n_nodes
+
+    max_non_root_layers = min(5, remaining_nodes)
+    min_non_root_layers = 1 if remaining_nodes < 4 else 2
+    n_non_root_layers = int(rng.integers(min_non_root_layers, max_non_root_layers + 1))
+
+    layer_sizes = np.ones(n_non_root_layers, dtype=int)
+    leftover = remaining_nodes - n_non_root_layers
+    if leftover > 0:
+        layer_weights = rng.dirichlet(np.linspace(1.4, 0.8, n_non_root_layers))
+        layer_sizes += rng.multinomial(leftover, layer_weights)
+
+    layer_assignments = [0] * n_roots
+    for layer_id, layer_size in enumerate(layer_sizes, start=1):
+        layer_assignments.extend([layer_id] * int(layer_size))
+
+    return layer_assignments[:n_nodes]
+
+
+def sample_hub_nodes(
+    rng: np.random.Generator,
+    layer_assignments: list[int],
+) -> tuple[list[int], dict[int, float]]:
+    """Pick a few early nodes that should receive strong out-degree preference."""
+    candidate_nodes = [node_id for node_id, layer_id in enumerate(layer_assignments) if layer_id <= 1]
+    if not candidate_nodes:
+        return [], {}
+
+    max_hubs = min(3, len(candidate_nodes))
+    n_hubs = 1 if max_hubs == 1 else int(rng.integers(1, max_hubs + 1))
+    hub_nodes = sorted(rng.choice(candidate_nodes, size=n_hubs, replace=False).tolist())
+    hub_strengths = {node_id: float(rng.uniform(2.0, 4.5)) for node_id in hub_nodes}
+    return hub_nodes, hub_strengths
+
+
+def sample_parent_count(
+    rng: np.random.Generator,
+    max_possible_parents: int,
+) -> tuple[int, bool]:
+    """Sample sparse parent counts with a small heavy-tail of denser nodes."""
+    if max_possible_parents <= 0:
+        return 0, False
+
+    use_dense_tail = bool(rng.uniform() < 0.14)
+    if use_dense_tail and max_possible_parents >= 3:
+        n_parents = int(rng.integers(3, min(5, max_possible_parents) + 1))
+        return n_parents, True
+
+    sparse_options = np.arange(1, min(2, max_possible_parents) + 1)
+    sparse_probs = np.array([0.62, 0.38][: len(sparse_options)], dtype=float)
+    sparse_probs = sparse_probs / sparse_probs.sum()
+    n_parents = int(rng.choice(sparse_options, p=sparse_probs))
+    return n_parents, False
+
+
+def sample_weighted_parents(
+    rng: np.random.Generator,
+    node_id: int,
+    layer_assignments: list[int],
+    hub_strengths: dict[int, float],
+    n_parents: int,
+) -> list[int]:
+    """Sample parent ids with strong preference for same or nearby layers."""
+    if n_parents <= 0 or node_id <= 0:
+        return []
+
+    current_layer = layer_assignments[node_id]
+    candidate_nodes = list(range(node_id))
+    selected_parents: list[int] = []
+
+    eligible_hubs = [
+        parent_id
+        for parent_id in candidate_nodes
+        if parent_id in hub_strengths and layer_assignments[parent_id] <= current_layer
+    ]
+    if eligible_hubs and n_parents > 0 and rng.uniform() < 0.7:
+        hub_weights = np.array(
+            [
+                hub_strengths[parent_id] / (1.0 + max(0, current_layer - layer_assignments[parent_id] - 1))
+                for parent_id in eligible_hubs
+            ],
+            dtype=float,
+        )
+        hub_weights = hub_weights / hub_weights.sum()
+        selected_parents.append(int(rng.choice(eligible_hubs, p=hub_weights)))
+
+    while len(selected_parents) < n_parents:
+        remaining_candidates = [parent_id for parent_id in candidate_nodes if parent_id not in selected_parents]
+        if not remaining_candidates:
+            break
+
+        weights = np.array(
+            [
+                (
+                    2.0
+                    if current_layer == layer_assignments[parent_id]
+                    else 3.4
+                    if current_layer - layer_assignments[parent_id] == 1
+                    else 1.4
+                    if current_layer - layer_assignments[parent_id] == 2
+                    else 0.35
+                )
+                * (hub_strengths.get(parent_id, 1.0))
+                for parent_id in remaining_candidates
+            ],
+            dtype=float,
+        )
+        weights = weights / weights.sum()
+        selected_parents.append(int(rng.choice(remaining_candidates, p=weights)))
+
+    return sorted(selected_parents)
+
+
+def sample_node_operator(
+    rng: np.random.Generator,
+    n_samples: int,
+    n_parents: int,
+) -> tuple[str, NodeOperator]:
+    """Sample node mechanisms from a simple-first prior."""
+    if n_parents == 0:
+        root_dist = str(rng.choice(["normal", "uniform"], p=[0.85, 0.15]))
+        return f"root_{root_dist}", make_root_op(n_samples=n_samples, root_dist=root_dist)
+
+    op_name = str(
+        rng.choice(
+            ["linear", "nonlinear_tanh", "nonlinear_sin", "nonlinear_interaction", "mlp", "tree"],
+            p=[0.62, 0.14, 0.08, 0.08, 0.05, 0.03],
+        )
+    )
+    if op_name == "linear":
+        return op_name, linear_op(noise_scale=float(rng.uniform(0.02, 0.18)))
+    if op_name == "nonlinear_tanh":
+        return op_name, simple_nonlinear_op(kind="tanh", noise_scale=float(rng.uniform(0.02, 0.12)))
+    if op_name == "nonlinear_sin":
+        return op_name, simple_nonlinear_op(kind="sin", noise_scale=float(rng.uniform(0.02, 0.12)))
+    if op_name == "nonlinear_interaction":
+        return op_name, simple_nonlinear_op(kind="interaction", noise_scale=float(rng.uniform(0.02, 0.12)))
+    if op_name == "tree":
+        return op_name, tree_like_op(noise_scale=float(rng.uniform(0.01, 0.08)))
+
+    return op_name, nonlinear_mlp_op(
+        hidden_dim=int(rng.integers(4, 10)),
+        noise_scale=float(rng.uniform(0.01, 0.08)),
+    )
+
+
+def summarize_sampled_dag(
+    specs: list[NodeSpec],
+    layer_assignments: list[int],
+    hub_nodes: list[int],
+    hub_strengths: dict[int, float],
+    dense_nodes: list[int],
+) -> dict[str, Any]:
+    """Build inspectable metadata describing the sampled graph prior."""
+    children = build_children_map(specs)
+    parent_counts = {spec.node_id: len(spec.parents) for spec in specs}
+    mechanism_choices = {spec.node_id: spec.op_name for spec in specs}
+    mechanism_counts: dict[str, int] = {}
+    for op_name in mechanism_choices.values():
+        mechanism_counts[op_name] = mechanism_counts.get(op_name, 0) + 1
+
+    edge_count = sum(parent_counts.values())
+    local_edge_count = sum(
+        1
+        for spec in specs
+        for parent_id in spec.parents
+        if abs(layer_assignments[spec.node_id] - layer_assignments[parent_id]) <= 1
+    )
+
+    layers: dict[int, list[int]] = {}
+    for node_id, layer_id in enumerate(layer_assignments):
+        layers.setdefault(layer_id, []).append(node_id)
+
+    return {
+        "n_layers": len(layers),
+        "layer_assignments": {node_id: layer_id for node_id, layer_id in enumerate(layer_assignments)},
+        "layers": layers,
+        "hub_nodes": hub_nodes,
+        "hub_strengths": hub_strengths,
+        "hub_out_degrees": {node_id: len(children[node_id]) for node_id in hub_nodes},
+        "dense_nodes": dense_nodes,
+        "parent_counts": parent_counts,
+        "mechanism_choices": mechanism_choices,
+        "mechanism_counts": mechanism_counts,
+        "edge_count": edge_count,
+        "mean_parents_per_node": float(np.mean(list(parent_counts.values()))) if parent_counts else 0.0,
+        "local_edge_fraction": float(local_edge_count / edge_count) if edge_count else 0.0,
+    }
+
+
 def sample_dag(
     rng: np.random.Generator,
     n_nodes: int,
     n_roots: int,
     n_samples: int,
-) -> list[NodeSpec]:
-    """Sample a DAG in topological order where later nodes depend on earlier ones."""
+    return_metadata: bool = False,
+) -> list[NodeSpec] | tuple[list[NodeSpec], dict[str, Any]]:
+    """Sample a structured DAG prior with layers, sparsity, hubs, and biased mechanisms."""
     specs: list[NodeSpec] = []
 
+    layer_assignments = sample_layer_assignments(rng=rng, n_nodes=n_nodes, n_roots=n_roots)
+    hub_nodes, hub_strengths = sample_hub_nodes(rng=rng, layer_assignments=layer_assignments)
+    dense_nodes: list[int] = []
+
     for node_id in range(n_nodes):
+        max_possible_parents = node_id
         if node_id < n_roots:
-            root_dist = str(rng.choice(["normal", "uniform"]))
-            specs.append(
-                NodeSpec(
-                    node_id=node_id,
-                    parents=[],
-                    op_name=f"root_{root_dist}",
-                    op=make_root_op(n_samples=n_samples, root_dist=root_dist),
-                )
-            )
+            op_name, op = sample_node_operator(rng=rng, n_samples=n_samples, n_parents=0)
+            specs.append(NodeSpec(node_id=node_id, parents=[], op_name=op_name, op=op))
             continue
 
-        max_possible_parents = min(4, node_id)
-        n_parents = int(rng.integers(1, max_possible_parents + 1))
-        parents = sorted(rng.choice(node_id, size=n_parents, replace=False).tolist())
+        n_parents, is_dense = sample_parent_count(rng=rng, max_possible_parents=max_possible_parents)
+        parents = sample_weighted_parents(
+            rng=rng,
+            node_id=node_id,
+            layer_assignments=layer_assignments,
+            hub_strengths=hub_strengths,
+            n_parents=n_parents,
+        )
+        if is_dense:
+            dense_nodes.append(node_id)
 
-        op_name = str(rng.choice(["linear", "mlp", "tree"]))
-        if op_name == "linear":
-            op = linear_op(noise_scale=float(rng.uniform(0.02, 0.2)))
-        elif op_name == "tree":
-            op = tree_like_op(noise_scale=float(rng.uniform(0.01, 0.1)))
-        else:
-            op = nonlinear_mlp_op(
-                hidden_dim=int(rng.integers(4, 12)),
-                noise_scale=float(rng.uniform(0.01, 0.1)),
-            )
-
+        op_name, op = sample_node_operator(rng=rng, n_samples=n_samples, n_parents=len(parents))
         specs.append(NodeSpec(node_id=node_id, parents=parents, op_name=op_name, op=op))
 
+    metadata = summarize_sampled_dag(
+        specs=specs,
+        layer_assignments=layer_assignments,
+        hub_nodes=hub_nodes,
+        hub_strengths=hub_strengths,
+        dense_nodes=dense_nodes,
+    )
+    if return_metadata:
+        return specs, metadata
     return specs
 
 
