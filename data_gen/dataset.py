@@ -90,24 +90,61 @@ def sample_population_context(
     }
 
 
+def resolve_mechanism_profile_overrides(mechanism_profile: str) -> dict[str, list[float]]:
+    """Map a named mechanism profile to DAG operator probability overrides."""
+    if mechanism_profile == "linear":
+        return {
+            "continuous_op_probs": [0.92, 0.03, 0.01, 0.01, 0.02, 0.01],
+            "binary_op_probs": [0.90, 0.07, 0.03],
+            "count_op_probs": [0.88, 0.08, 0.04],
+            "categorical_op_probs": [0.78, 0.22],
+        }
+    if mechanism_profile == "nonlinear":
+        return {
+            "continuous_op_probs": [0.10, 0.24, 0.18, 0.18, 0.16, 0.14],
+            "binary_op_probs": [0.18, 0.48, 0.34],
+            "count_op_probs": [0.18, 0.50, 0.32],
+            "categorical_op_probs": [0.52, 0.48],
+        }
+    raise ValueError(f"Unsupported mechanism_profile: {mechanism_profile}")
+
+
 def sample_dataset_regime(
     rng: np.random.Generator,
     n_samples: int,
     missing_rate: float,
+    regime_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sample a high-level regime and derive downstream generator controls."""
-    difficulty_level = str(rng.choice(["easy", "medium", "hard"], p=[0.3, 0.45, 0.25]))
-    graph_sparsity = str(rng.choice(["sparse", "dense"], p=[0.65, 0.35]))
+    regime_overrides = regime_overrides or {}
+    difficulty_level = str(
+        regime_overrides.get(
+            "difficulty",
+            rng.choice(["easy", "medium", "hard"], p=[0.3, 0.45, 0.25]),
+        )
+    )
+    graph_sparsity = str(
+        regime_overrides.get(
+            "graph_sparsity",
+            rng.choice(["sparse", "dense"], p=[0.65, 0.35]),
+        )
+    )
     population_structure = str(
-        rng.choice(
-            ["independent_samples", "clustered_subpopulations", "mild_train_test_population_shift"],
-            p=[0.45, 0.35, 0.20],
+        regime_overrides.get(
+            "population_structure",
+            rng.choice(
+                ["independent_samples", "clustered_subpopulations", "mild_train_test_population_shift"],
+                p=[0.45, 0.35, 0.20],
+            ),
         )
     )
     missingness_style = str(
-        rng.choice(
-            ["low_mcar", "high_mcar", "mar_heavy", "target_dependent", "block_group"],
-            p=[0.24, 0.14, 0.26, 0.16, 0.20],
+        regime_overrides.get(
+            "missingness_style",
+            rng.choice(
+                ["low_mcar", "high_mcar", "mar_heavy", "target_dependent", "block_group"],
+                p=[0.24, 0.14, 0.26, 0.16, 0.20],
+            ),
         )
     )
 
@@ -188,9 +225,16 @@ def sample_dataset_regime(
         structure_type=population_structure,
         difficulty_level=difficulty_level,
     )
-    target_noise = float(rng.uniform(*difficulty_config["target_noise_range"]))
+    difficulty_score = float(regime_overrides.get("difficulty_score", difficulty_config["difficulty_score"]))
+    mechanism_complexity = str(
+        regime_overrides.get("mechanism_complexity", difficulty_config["mechanism_complexity"])
+    )
+    target_noise = float(regime_overrides.get("target_noise", rng.uniform(*difficulty_config["target_noise_range"])))
     effective_missing_rate = float(
         np.clip(missing_rate * missingness_config["missing_rate_multiplier"], 0.0, 0.6)
+    )
+    effective_missing_rate = float(
+        np.clip(regime_overrides.get("effective_missing_rate", effective_missing_rate), 0.0, 0.6)
     )
 
     dag_prior_config = {
@@ -204,14 +248,20 @@ def sample_dataset_regime(
         "count_op_probs": difficulty_config["count_op_probs"],
         "categorical_op_probs": difficulty_config["categorical_op_probs"],
     }
+    mechanism_profile = regime_overrides.get("mechanism_profile")
+    if mechanism_profile is not None:
+        dag_prior_config.update(
+            resolve_mechanism_profile_overrides(str(mechanism_profile))
+        )
+    dag_prior_config.update(dict(regime_overrides.get("dag_prior_overrides", {})))
 
     return {
         "difficulty": difficulty_level,
-        "difficulty_score": difficulty_config["difficulty_score"],
+        "difficulty_score": difficulty_score,
         "graph_sparsity": graph_sparsity,
         "population_structure": population_structure,
         "missingness_style": missingness_style,
-        "mechanism_complexity": difficulty_config["mechanism_complexity"],
+        "mechanism_complexity": mechanism_complexity,
         "target_noise": target_noise,
         "effective_missing_rate": effective_missing_rate,
         "dag_prior_config": dag_prior_config,
@@ -1058,6 +1108,7 @@ def generate_scm_classification_dataset(
     categorical_missing_as_category_fraction: float = 0.3,
     random_state: int = 0,
     n_classes: int = 2,
+    regime_overrides: dict[str, Any] | None = None,
 ) -> SyntheticDataset:
     """Generate a synthetic classification dataset from an SCM-style DAG."""
     if n_features < 2:
@@ -1079,7 +1130,12 @@ def generate_scm_classification_dataset(
 
     rng = np.random.default_rng(random_state)
 
-    regime = sample_dataset_regime(rng=rng, n_samples=n_samples, missing_rate=missing_rate)
+    regime = sample_dataset_regime(
+        rng=rng,
+        n_samples=n_samples,
+        missing_rate=missing_rate,
+        regime_overrides=regime_overrides,
+    )
     difficulty = float(regime["difficulty_score"])
     target_noise = float(regime["target_noise"])
     effective_missing_rate = float(regime["effective_missing_rate"])
@@ -1211,6 +1267,7 @@ def generate_scm_classification_dataset(
         "ordinal_fraction": ordinal_fraction,
         "categorical_missing_as_category_fraction": categorical_missing_as_category_fraction,
         "uninformative_fraction": uninformative_fraction,
+        "regime_overrides": regime_overrides or {},
         "class_balance": float(np.mean(y)) if n_classes == 2 else None,
         "class_distribution": {
             int(class_id): float(class_fraction)
@@ -1245,6 +1302,7 @@ def generate_scm_binary_classification_dataset(
     categorical_missing_as_category_fraction: float = 0.3,
     random_state: int = 0,
     n_classes: int = 2,
+    regime_overrides: dict[str, Any] | None = None,
 ) -> SyntheticDataset:
     """Backward-compatible wrapper for SCM-based classification dataset generation."""
     return generate_scm_classification_dataset(
@@ -1259,4 +1317,5 @@ def generate_scm_binary_classification_dataset(
         categorical_missing_as_category_fraction=categorical_missing_as_category_fraction,
         random_state=random_state,
         n_classes=n_classes,
+        regime_overrides=regime_overrides,
     )
