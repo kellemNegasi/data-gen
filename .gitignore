@@ -16,3 +16,5 @@ wheels/
 **__pycache__/*
 *.zip
 .ipynb_checkpoints/
+*.gz
+.csv

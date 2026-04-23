@@ -20,6 +20,7 @@ from .evaluation import (
     evaluate_stress_regimes,
     get_optional_model_availability,
 )
+from .real_datasets import prepare_common_openml_classification_datasets
 
 __all__ = [
     "SyntheticDataset",
@@ -33,4 +34,5 @@ __all__ = [
     "generate_scm_binary_classification_dataset",
     "generate_scm_classification_dataset",
     "get_optional_model_availability",
+    "prepare_common_openml_classification_datasets",
 ]

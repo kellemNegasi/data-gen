@@ -1232,6 +1232,11 @@ def generate_scm_classification_dataset(
         "target_node": target_node,
         "target_node_family": spec_by_node[target_node].node_family,
         "feature_nodes": feature_nodes,
+        "feature_node_map": {
+            column_name: int(column_metadata["source_node"])
+            for column_name, column_metadata in feature_metadata.items()
+            if column_metadata.get("informative", False) and "source_node" in column_metadata
+        },
         "n_nodes": n_nodes,
         "n_roots": n_roots,
         "n_classes": n_classes,
@@ -1275,6 +1280,27 @@ def generate_scm_classification_dataset(
         },
         "graph_ops": [spec.op_name for spec in specs],
         "node_families": {spec.node_id: spec.node_family for spec in specs},
+        "graph_debug": {
+            "edges": [
+                {"source": int(parent_id), "target": int(spec.node_id)}
+                for spec in specs
+                for parent_id in spec.parents
+            ],
+            "node_specs": {
+                int(spec.node_id): {
+                    "parents": [int(parent_id) for parent_id in spec.parents],
+                    "node_family": spec.node_family,
+                    "op_name": spec.op_name,
+                    "family_metadata": spec.family_metadata,
+                }
+                for spec in specs
+            },
+            "node_values": {
+                int(node_id): values.copy()
+                for node_id, values in node_values.items()
+            },
+            "target_node_values": node_values[target_node].copy(),
+        },
         "graph_prior_metadata": graph_prior_metadata,
         "feature_selection_summary": selection_summary,
         "target_metadata": target_metadata,
